@@ -39,6 +39,7 @@ Decisiones (y por qué):
   * Solo cuenta PRACTICE y solo lectura: este módulo no opera ni manda órdenes.
 """
 
+import calendar
 import logging
 import os
 import threading
@@ -390,21 +391,101 @@ def _decimales(valores):
     return min(max(mejor, 2), 8)
 
 
-def fetch_candles(symbol, timeframe, cantidad=None):
+# ── Caché para Backtesting ──
+# El reproductor avanza UNA vela por paso y cada paso pide el gráfico completo
+# (~1500 velas = 2 pedidos a IQ). Para no esperar a IQ en cada paso, se guarda
+# en memoria la ventana de velas ya cerradas que se pidió (con 300 velas de
+# margen hacia adelante) y los pasos siguientes salen de ahí.
+_hist = OrderedDict()           # (nombre, size) -> {"velas": {from: vela}, "lo", "hi", "agotado"}
+_HIST_MAX_CLAVES = 8
+_HIST_MAX_VELAS = 30000
+_MARGEN_ADELANTE = 300
+
+
+def _velas_hasta(api, nombre, size, fin, total):
+    """Las últimas `total` velas CRUDAS con from < `fin` (UTC), de más vieja a más
+    nueva. Solo velas ya cerradas se guardan en la caché; la que está en formación
+    siempre se pide fresca."""
+    ahora = _ahora_utc()
+    cerrado = ahora - (ahora % size)            # inicio de la vela en formación
+    if fin > cerrado:                           # toca la vela viva: sin caché
+        return _historial(api, nombre, size, total, hasta_ts=fin)
+
+    clave = (nombre, size)
+    ent = _hist.get(clave)
+    if ent and fin <= ent["hi"]:
+        utiles = sorted(k for k in ent["velas"] if k < fin)
+        if len(utiles) >= total or ent["agotado"]:
+            _hist.move_to_end(clave)
+            return [ent["velas"][k] for k in utiles[-total:]]
+
+    fin_pedido = min(fin + _MARGEN_ADELANTE * size, cerrado)
+    pedir = total + (fin_pedido - fin) // size + 1
+    crudas = _historial(api, nombre, size, pedir, hasta_ts=fin_pedido)
+    agotado = len(crudas) < pedir
+    nuevas = {int(c["from"]): c for c in crudas if int(c["from"]) + size <= cerrado}
+    if nuevas:
+        lo = 0 if agotado else min(nuevas)
+        if ent and lo <= ent["hi"] and ent["lo"] <= fin_pedido:   # se solapan: se unen
+            ent["velas"].update(nuevas)
+            ent["lo"] = min(ent["lo"], lo)
+            ent["hi"] = max(ent["hi"], fin_pedido)
+            ent["agotado"] = ent["agotado"] or (agotado and lo <= ent["lo"])
+        else:
+            ent = {"velas": nuevas, "lo": lo, "hi": fin_pedido, "agotado": agotado}
+        if len(ent["velas"]) > _HIST_MAX_VELAS:
+            for k in sorted(ent["velas"])[:len(ent["velas"]) - _HIST_MAX_VELAS]:
+                del ent["velas"][k]
+            ent["lo"] = min(ent["velas"]); ent["agotado"] = False
+        _hist[clave] = ent
+        _hist.move_to_end(clave)
+        while len(_hist) > _HIST_MAX_CLAVES:
+            _hist.popitem(last=False)
+    utiles = sorted(k for k in (ent["velas"] if ent else nuevas) if k < fin)
+    fuente = ent["velas"] if ent else nuevas
+    return [fuente[k] for k in utiles[-total:]]
+
+
+def _hasta_a_utc(hasta):
+    """El "Hasta" del selector (AAAA-MM-DDTHH:MM, en la hora del EJE del gráfico =
+    UTC + desfase) -> segundos UTC reales. Solo fecha = hasta el final de ese día."""
+    t = (hasta or "").strip()
+    try:
+        if "T" in t:
+            try:
+                dt = datetime.strptime(t, "%Y-%m-%dT%H:%M")
+            except ValueError:
+                dt = datetime.strptime(t, "%Y-%m-%dT%H:%M:%S")
+        else:
+            dt = datetime.strptime(t, "%Y-%m-%d") + timedelta(days=1)
+    except ValueError:
+        raise IqError(f"Fecha 'Hasta' inválida: {hasta!r}")
+    return calendar.timegm(dt.timetuple()) - offset_segundos()
+
+
+def fetch_candles(symbol, timeframe, cantidad=None, hasta=None):
     """Velas para el motor de cálculo: DataFrame [datetime, open, high, low, close,
     volume] con la hora ya desplazada (ver offset_segundos) y `attrs["digits"]`.
-    Devuelve (DataFrame, texto de origen)."""
+    `hasta` (Backtesting): hora del eje del gráfico; trae las velas hasta esa hora
+    (incluida la vela que la contiene, como hacía MT5). Devuelve (DataFrame, texto)."""
     nombre = resolver_nombre(symbol)
     size = _tamano(timeframe)
     total = max(50, min(int(cantidad or velas_por_defecto()), velas_por_defecto()))
+    hasta_utc = _hasta_a_utc(hasta) if hasta else None
 
     with _lock:
         api = _cliente()
-        crudas = _historial(api, nombre, size, total)
+        if hasta_utc is None:
+            crudas = _historial(api, nombre, size, total)
+        else:
+            crudas = [c for c in _velas_hasta(api, nombre, size, hasta_utc + size, total)
+                      if int(c["from"]) <= hasta_utc][-total:]
     if not crudas:
-        raise IqError(f"IQ Option no devolvió velas para {nombre} {timeframe.upper()}.")
+        raise IqError(f"IQ Option no devolvió velas para {nombre} {timeframe.upper()}"
+                      + (f" hasta {hasta}." if hasta else "."))
 
-    _asegurar_stream(nombre, size)
+    if hasta_utc is None:
+        _asegurar_stream(nombre, size)      # precio en vivo solo si el gráfico llega al presente
 
     off = offset_segundos()
     df = pd.DataFrame({
@@ -419,6 +500,22 @@ def fetch_candles(symbol, timeframe, cantidad=None):
     df.attrs["nombre_exacto"] = nombre
     etiqueta = f"IQ Option — {nombre} {timeframe.upper()} ({len(df)} velas, hasta {df['datetime'].iloc[-1]})"
     return df, etiqueta
+
+
+def fetch_newer(symbol, timeframe, desde_ts, cantidad=300):
+    """Backtesting: velas POSTERIORES a `desde_ts` (tiempo del gráfico) en crudo
+    ({time, open, high, low, close}), sin indicadores. Pueden ser menos de
+    `cantidad` (o ninguna) si el corte está cerca del presente."""
+    nombre = resolver_nombre(symbol)
+    size = _tamano(timeframe)
+    off = offset_segundos()
+    desde_utc = int(desde_ts) - off
+    cantidad = max(1, int(cantidad))
+    with _lock:
+        api = _cliente()
+        fin = desde_utc + (cantidad * 2 + 2) * size
+        crudas = _velas_hasta(api, nombre, size, fin, cantidad * 2 + 2)
+    return [_a_vela(c, off) for c in crudas if int(c["from"]) > desde_utc][:cantidad]
 
 
 def fetch_older(symbol, timeframe, antes_de_ts, cantidad=500):

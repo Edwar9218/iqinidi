@@ -304,16 +304,15 @@ def _limpiar_nan(o):
 
 
 def compute_analysis(symbol=None, timeframe_override=None, hasta=None, auto_pivot_override=None):
-    # `hasta` se conserva en la firma por compatibilidad con el contrato de la
-    # API original, pero se IGNORA: este proyecto no tiene Backtesting, el
-    # gráfico siempre llega hasta la última vela en vivo de IQ Option.
+    # `hasta` (Backtesting): hora del eje del gráfico hasta la que se corta el análisis;
+    # vacío = en vivo, hasta la última vela de IQ Option.
     symbol = (symbol or "").strip()
     timeframe = (timeframe_override or iq_client.TIMEFRAME_DEFECTO).upper()
     if not symbol:
         return {"error": "Elige una divisa en el buscador."}
 
     try:
-        data, source = iq_client.fetch_candles(symbol, timeframe, cantidad=live_bars_needed())
+        data, source = iq_client.fetch_candles(symbol, timeframe, cantidad=live_bars_needed(), hasta=hasta)
     except iq_client.IqError as e:
         return {"error": str(e)}
     symbol = data.attrs.get("nombre_exacto", symbol.upper())

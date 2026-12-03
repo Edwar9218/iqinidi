@@ -1,8 +1,8 @@
 # Gráfico IQ Option — indicadores en vivo
 
 Solo la pestaña **Gráfico** del proyecto (canales, Kalman, KN TP/SL, S/R Avanzado, S/R Fractal,
-Secuencia, TZT, dibujos), alimentada por IQ Option en lugar de MT5. **Sin backtesting** (el código
-sigue ahí pero oculto). **Solo lee precios: no opera ni manda órdenes.**
+Secuencia, TZT, dibujos) **con Backtesting**, alimentada por IQ Option en lugar de MT5.
+**Solo lee precios: no opera ni manda órdenes.**
 
 ## Cómo correrlo
 1. Abre `credenciales.py` y pon tu correo y contraseña de IQ Option (y tu `UTC_OFFSET_HORAS`; Colombia = -5).
@@ -21,3 +21,10 @@ sigue ahí pero oculto). **Solo lee precios: no opera ni manda órdenes.**
 - Solo binarias/turbo (incluye OTC). Digital, forex/CFD y cripto de IQ no se pudieron leer con esta librería.
 - Los indicadores y dibujos se guardan en el navegador (localStorage).
 - El eje de tiempo muestra UTC + `UTC_OFFSET_HORAS`.
+
+## Backtesting
+- Botón **⏱ Backtesting** (arriba a la izquierda): elige día/hora/minuto en «Hasta (hora del eje)» y el gráfico se corta ahí.
+- ⏮ ▶ ⏭ avanzan vela a vela; hay velocidad 0.5x–4x. «Ver lo posterior» muestra las velas que vinieron después, sin indicadores.
+- Los OTC operan 24/7; las divisas reales saltan el fin de semana (cierra vie ~22:00 UTC, abre dom ~22:00 UTC).
+- En S15/S30 cada paso avanza 1 minuto (el selector llega al minuto).
+- Solo hay historial que IQ Option entregue; si pides una fecha muy vieja puede venir vacío.

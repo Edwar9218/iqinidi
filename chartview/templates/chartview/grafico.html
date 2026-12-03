@@ -885,9 +885,6 @@
   body { background: #0d1017; color: #d1d4dc; font-family: 'Segoe UI', Arial, sans-serif; }
   a { color: inherit; }
 
-  /* Backtesting: sigue en el código (no se borra) pero por ahora no se muestra. */
-  #modo-grafico-toggle { display: none !important; }
-
   .symbol-input { width: 170px !important; }
 
   /* Buscador de activos */
@@ -929,8 +926,8 @@
     <button id="btn-modo-backtesting" class="modo-btn" type="button" title="Elegí una fecha/hora pasada y repasá el gráfico vela a vela">⏱ Backtesting</button>
   </div>
   <div id="controles-backtesting">
-    <label for="fecha-dia" title="Es la hora del servidor de MT5: la misma que se ve en el eje del gráfico y en las velas, no la de tu computador.">📅 Hasta (hora MT5):</label>
-    <!-- El valor real vive en #fecha-global ("AAAA-MM-DDTHH:MM", hora del servidor MT5), oculto:
+    <label for="fecha-dia" title="Es la hora del eje del gráfico (UTC + tu desfase de credenciales.py): la misma que se ve en las velas, no la de tu computador.">📅 Hasta (hora del eje):</label>
+    <!-- El valor real vive en #fecha-global ("AAAA-MM-DDTHH:MM", hora del eje del gráfico), oculto:
          todo el código lo sigue leyendo/escribiendo igual. Los 3 controles visibles son solo la
          "cara": calendario para el día y hora/minuto en formato 24 h (sin a. m./p. m.). -->
     <input id="fecha-global" type="hidden" />
@@ -940,7 +937,7 @@
       <span class="dos-puntos">:</span>
       <select id="fecha-minuto" title="Minuto"></select>
     </span>
-    <span id="hora-servidor-info" title="Hora del servidor de MT5"></span>
+    <span id="hora-servidor-info" title="Hora del eje del gráfico"></span>
     <label id="lbl-futuro" title="Tras clic + Enter o buscar una fecha/hora, muestra a la derecha las velas posteriores sin indicadores">
       <input type="checkbox" id="chk-futuro" checked> Ver lo posterior
     </label>
@@ -5025,14 +5022,15 @@ function actualizarLinkTablero() { /* sin tablero en este proyecto */ }
   pintar("");
 })();
 
+// El selector "Hasta" llega al minuto: en S15/S30 cada paso avanza 1 minuto (4 / 2 velas).
 const TF_MINUTOS = {
-  M1: 1, M5: 5, M15: 15, M30: 30,
+  S15: 1, S30: 1, M1: 1, M2: 2, M5: 5, M10: 10, M15: 15, M30: 30,
   H1: 60, H2: 120, H3: 180, H4: 240, H6: 360, H8: 480, H12: 720,
   D1: 1440, W1: 10080, MN1: 43200,
 };
 const INTERVALO_BASE_MS = 1500;   // a velocidad 1x, espera entre paso y paso
 const INTERVALO_MIN_MS = 300;     // piso de seguridad: nunca menos que esto entre pedidos al servidor,
-                                   // sin importar la velocidad — para no bombardear MT5/el bróker.
+                                   // sin importar la velocidad — para no bombardear a IQ Option.
 
 let reproduciendo = false;
 let timeoutReproductor = null;
@@ -5076,7 +5074,7 @@ async function cargarHoraServidor() {
     }
     console.log("[hora] eje del gráfico:", data);
   } catch (e) {
-    console.warn("[hora MT5] no se pudo leer la hora del servidor, se usa la del computador:", e);
+    console.warn("[hora] no se pudo leer la hora del servidor, se usa la del computador:", e);
   }
 }
 
@@ -5099,50 +5097,49 @@ function fechaGlobalComoDate() {
 }
 
 // ══════════════════════════════════════════════════════════
-// Fin de semana / mercado cerrado (en HORA DEL SERVIDOR MT5).
-// Los brókers de MT5 alinean el día al cierre de Nueva York: la
-// medianoche del servidor es las 17:00 de Nueva York. El forex cierra el
-// viernes a esa hora (= sábado 00:00 del servidor) y reabre el domingo a
-// las 17:00 de Nueva York (= lunes 00:00 del servidor; algunos brókers
-// muestran las primeras velas desde el domingo ~23:00). Esto vale igual
-// con servidor en GMT+2 o GMT+3, porque el horario de verano mueve el
-// servidor y Nueva York a la vez.
-// Se usa el domingo 23:00 como apertura: en el peor caso el reproductor
-// se detiene o salta hasta 1 hora antes de que el mercado abra de
-// verdad, nunca "salta" horas donde el mercado sigue operando. Si el
-// bróker abre distinto, se ajusta acá.
-const MERCADO_CIERRA_VIERNES_HORA = 24;   // 24 = sábado 00:00 (el viernes se opera completo)
-const MERCADO_ABRE_DOMINGO_HORA = 23;
+// Fin de semana / mercado cerrado.
+// Las divisas "reales" de IQ Option (EURUSD-op…) cierran el viernes ~22:00 UTC
+// y reabren el domingo ~22:00 UTC; los OTC (y las criptos) operan 24/7. Los
+// Date del reproductor guardan la hora del EJE (UTC + desfase), así que para
+// decidir se pasa a reloj UTC y se vuelve. Si el cierre real difiere unos
+// minutos no pasa nada: avanzarPasoYCargar sigue de largo hasta ver una vela nueva.
+// ══════════════════════════════════════════════════════════
+const MERCADO_CIERRA_VIERNES_HORA = 22;   // UTC
+const MERCADO_ABRE_DOMINGO_HORA = 22;     // UTC
+
+function activoSinCierre() {
+  const sym = (typeof panel1 !== "undefined" && panel1) ? (panel1.getSymbolActual() || "") : "";
+  return /-OTC$/i.test(sym) || /^(BTC|ETH|LTC|XRP|BCH|EOS|DASH|ZEC|NEO|ADA|DOGE|SOL)/i.test(sym);
+}
+const aRelojUTC  = f => new Date(f.getTime() - (servidorOffsetMs || 0));
+const deRelojUTC = f => new Date(f.getTime() + (servidorOffsetMs || 0));
 
 function mercadoCerrado(fecha) {
-  const dia = fecha.getDay();               // 0=domingo … 5=viernes, 6=sábado
-  const hora = fecha.getHours();
-  if (dia === 6) return true;                                            // sábado: cerrado todo el día
-  if (dia === 5 && hora >= MERCADO_CIERRA_VIERNES_HORA) return true;      // viernes, después del cierre
-  if (dia === 0 && hora < MERCADO_ABRE_DOMINGO_HORA) return true;         // domingo, antes de la apertura
+  if (activoSinCierre()) return false;
+  const u = aRelojUTC(fecha);
+  const dia = u.getDay(), hora = u.getHours();     // 0=domingo … 5=viernes, 6=sábado
+  if (dia === 6) return true;
+  if (dia === 5 && hora >= MERCADO_CIERRA_VIERNES_HORA) return true;
+  if (dia === 0 && hora < MERCADO_ABRE_DOMINGO_HORA) return true;
   return false;
 }
 
-// Dada una fecha/hora dentro del fin de semana (mercadoCerrado === true),
-// devuelve el momento exacto en que el mercado vuelve a abrir (el
-// domingo que sigue, a la hora de apertura).
+// Dentro del fin de semana (mercadoCerrado === true): el momento en que reabre.
 function proximaAperturaMercado(fecha) {
-  const diasHastaDomingo = (7 - fecha.getDay()) % 7;
-  const apertura = new Date(fecha);
-  apertura.setDate(apertura.getDate() + diasHastaDomingo);
+  const u = aRelojUTC(fecha);
+  const apertura = new Date(u);
+  apertura.setDate(apertura.getDate() + (7 - u.getDay()) % 7);
   apertura.setHours(MERCADO_ABRE_DOMINGO_HORA, 0, 0, 0);
-  return apertura;
+  return deRelojUTC(apertura);
 }
 
-// Lo mismo pero yendo hacia atrás: devuelve el cierre del viernes
-// anterior a esa fecha (para cuando se retrocede ⏮ y se cae dentro del
-// fin de semana).
+// Yendo hacia atrás: el cierre del viernes anterior.
 function cierreViernesAnterior(fecha) {
-  const diasDesdeViernes = (fecha.getDay() + 2) % 7;
-  const cierre = new Date(fecha);
-  cierre.setDate(cierre.getDate() - diasDesdeViernes);
+  const u = aRelojUTC(fecha);
+  const cierre = new Date(u);
+  cierre.setDate(cierre.getDate() - (u.getDay() + 2) % 7);
   cierre.setHours(MERCADO_CIERRA_VIERNES_HORA, 0, 0, 0);
-  return cierre;
+  return deRelojUTC(cierre);
 }
 
 function setFechaGlobal(date) {
@@ -5442,30 +5439,92 @@ function mostrarPosteriorAlPausar() {
 }
 
 window.addEventListener("load", () => {
-  // Solo Modo Online: el Backtesting sigue en el código pero oculto (por ahora no se usa).
-  // Arranque: ?symbol=...&timeframe=... en la URL, o lo último que se vio.
+  // ── Atajo desde el tablero multi-temporalidad: si la URL trae
+  // ?symbol=...&timeframe=...&hasta=..., se precargan esos valores y se
+  // dispara la carga automáticamente — así un click en una fila del
+  // tablero (ej. "AUDUSD, H4") abre el gráfico ya armado, sin tener que
+  // configurar nada a mano. "hasta" puede venir como solo fecha
+  // ("2026-03-20", enlaces viejos → se completa a las 23:59) o como
+  // fecha y hora completa ("2026-03-20T14:30"). Si viene "hasta" (o
+  // ?modo=backtesting explícito) arranca directo en Modo Backtesting;
+  // si no, arranca en Modo Online — igual que funcionaba antes de que
+  // existiera todo esto. ──
   const urlParams = new URLSearchParams(window.location.search);
   const ultimo = lsLeer("iqg_ultimo", {}) || {};
-  const symInicial = (urlParams.get("symbol") || ultimo.symbol || "").toUpperCase();
-  const tfInicial = urlParams.get("timeframe") || ultimo.timeframe || "";
+  const atajoSymbol = (urlParams.get("symbol") || ultimo.symbol || "").toUpperCase();
+  const atajoTimeframe = urlParams.get("timeframe") || ultimo.timeframe || "";
+  let atajoHasta = urlParams.get("hasta");
+  if (atajoHasta) {
+    if (!atajoHasta.includes("T")) atajoHasta += "T23:59";
+    document.getElementById("fecha-global").value = atajoHasta;
+  }
+  const arrancaEnBacktesting = !!atajoHasta || urlParams.get("modo") === "backtesting";
 
   aplicarPreferenciasGuardadas();
   panel1 = crearPanel(document.getElementById("panel-1"));
   panel1.init();
   ubicarControlesPanel1();
 
-  if (symInicial) panel1.setSymbol(symInicial);
-  if (tfInicial) panel1.setTimeframe(tfInicial);
+  if (atajoSymbol) panel1.setSymbol(atajoSymbol.toUpperCase());
+  if (atajoTimeframe) panel1.setTimeframe(atajoTimeframe);
 
   cargarHoraServidor();
   setInterval(cargarHoraServidor, 10 * 60 * 1000);
 
-  activarModoOnline({ recargar: false });
-  if (symInicial) panel1.cargarDatos({ centrar: true });
-  else setTimeout(() => { const i = document.querySelector(".symbol-input"); if (i) i.focus(); }, 300);   // abre el buscador
+  if (arrancaEnBacktesting) {
+    activarModoBacktesting({ recargar: false }).then(() => {
+      if (atajoSymbol) panel1.cargarDatos({ centrar: true });
+    });
+  } else {
+    activarModoOnline({ recargar: false });
+    if (atajoSymbol) panel1.cargarDatos({ centrar: true });
+    else setTimeout(() => { const i = document.querySelector(".symbol-input"); if (i) i.focus(); }, 300);   // abre el buscador
+  }
+
+  // Casilla "Ver lo posterior": al encenderla muestra lo posterior al corte actual;
+  // al apagarla lo quita. Se recarga (no se dibuja a mano) para que los
+  // indicadores recuperen o pierdan sus proyecciones con el mismo camino de siempre.
+  const chkFuturo = document.getElementById("chk-futuro");
+  chkFuturo.checked = verFuturoCrudo;
+  chkFuturo.addEventListener("change", () => {
+    verFuturoCrudo = chkFuturo.checked;
+    try { localStorage.setItem("ver_futuro_crudo", verFuturoCrudo ? "1" : "0"); } catch (e) {}
+    const hasta = document.getElementById("fecha-global").value;
+    futuroCrudo = verFuturoCrudo && hasta ? { hasta } : null;
+    if (modoGrafico === "backtesting" && !reproduciendo) recargarPaneles({ centrar: false });
+  });
 
   document.getElementById("btn-split").addEventListener("click", toggleSplit);
   document.getElementById("btn-exportar-caso").addEventListener("click", exportarCasos);
+  document.getElementById("btn-modo-online").addEventListener("click", () => activarModoOnline());
+  document.getElementById("btn-modo-backtesting").addEventListener("click", () => activarModoBacktesting());
+
+  actualizarLinkTablero();
+  document.getElementById("fecha-global").addEventListener("change", actualizarLinkTablero);
+  // Si el usuario toca la fecha a mano mientras está reproduciendo, se
+  // pausa solo — si no, el próximo tick pisaría el cambio manual con
+  // el paso automático.
+  document.getElementById("fecha-global").addEventListener("change", () => {
+    actualizarLimiteReproductor();
+    if (reproduciendo) pausarReproductor();
+    // Si se tipeó la fecha a mano estando en Backtesting, se carga de
+    // una con ese valor — así "Play" o "⏭" ya arrancan desde ahí, en
+    // vez de mostrar el gráfico viejo hasta que se avance un paso.
+    if (modoGrafico === "backtesting") recargarPaneles();
+  });
+
+  document.getElementById("btn-play-pause").addEventListener("click", () => {
+    if (reproduciendo) { pausarReproductor(); mostrarPosteriorAlPausar(); }
+    else playReproductor();
+  });
+  document.getElementById("btn-paso-atras").addEventListener("click", () => {
+    pausarReproductor();
+    avanzarPasoYCargar(-1);
+  });
+  document.getElementById("btn-paso-adelante").addEventListener("click", () => {
+    pausarReproductor();
+    avanzarPasoYCargar(1);
+  });
 
   verificarServidor();
   setInterval(verificarServidor, 5000);

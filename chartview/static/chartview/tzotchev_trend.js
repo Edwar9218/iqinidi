@@ -41,7 +41,7 @@
   const DEFAULTS = {
     fuente: "ohlc4",       // precio sobre el que se miden los retornos
     lenM: 30,              // ventana principal (siempre activa)
-    usarRapida: true,  lenF: 20,
+    usarRapida: true,  lenF: 5,
     usarLenta: true,   lenS: 60,
     umbralLong: 0.2,       // la línea tiene que cerrar por encima para pasar a LONG
     umbralShort: -0.2,     // ...y por debajo de esto para pasar a SHORT
